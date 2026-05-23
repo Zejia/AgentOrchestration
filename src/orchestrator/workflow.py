@@ -1,5 +1,6 @@
 """Workflow Manager — Defines and executes multi-step agent workflows."""
 
+import time
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
@@ -11,10 +12,17 @@ class StepStatus(Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    DELETED = "deleted"
 
 
 class WorkflowStep:
-    def __init__(self, name: str, handler: Callable, retries: int = 0, timeout: int = 300):
+    def __init__(
+        self,
+        name: str,
+        handler: Callable,
+        retries: int = 0,
+        timeout: int = 300,
+    ):
         self.id = str(uuid4())
         self.name = name
         self.handler = handler
@@ -33,10 +41,15 @@ class Workflow:
         self.steps: List[WorkflowStep] = []
         self._step_map: Dict[str, WorkflowStep] = {}
         self.status = StepStatus.PENDING
+        self.revision = 0
+        self.deleted = False
 
     def add_step(self, step: WorkflowStep) -> "Workflow":
+        if self.deleted:
+            raise ValueError(f"Workflow {self.id} has been deleted")
         self.steps.append(step)
         self._step_map[step.id] = step
+        self.revision += 1
         return self
 
     def get_step(self, step_id: str) -> Optional[WorkflowStep]:
@@ -46,6 +59,7 @@ class Workflow:
 class WorkflowManager:
     def __init__(self):
         self._workflows: Dict[str, Workflow] = {}
+        self._audit_events: List[Dict[str, Any]] = []
 
     def create_workflow(self, name: str, description: str = "") -> Workflow:
         workflow = Workflow(name, description)
@@ -59,21 +73,63 @@ class WorkflowManager:
         return list(self._workflows.values())
 
     def delete_workflow(self, workflow_id: str) -> bool:
-        return self._workflows.pop(workflow_id, None) is not None
+        workflow = self._workflows.pop(workflow_id, None)
+        if not workflow:
+            return False
+
+        workflow.deleted = True
+        workflow.revision += 1
+        workflow.status = StepStatus.DELETED
+        for step in workflow.steps:
+            if step.status in (StepStatus.PENDING, StepStatus.RUNNING):
+                step.status = StepStatus.SKIPPED
+
+        self._record_audit(
+            "workflow_deleted",
+            workflow_id,
+            revision=workflow.revision,
+        )
+        return True
+
+    def get_audit_events(self) -> List[Dict[str, Any]]:
+        return list(self._audit_events)
 
     def execute_workflow(self, workflow_id: str) -> bool:
         workflow = self._workflows.get(workflow_id)
         if not workflow:
             return False
 
+        start_revision = workflow.revision
         workflow.status = StepStatus.RUNNING
         for step in workflow.steps:
+            if not self._is_current_workflow(
+                workflow_id,
+                workflow,
+                start_revision,
+            ):
+                self._record_stale_poll(workflow, step)
+                return False
+
             step.status = StepStatus.RUNNING
             try:
                 result = step.handler()
+                if not self._is_current_workflow(
+                    workflow_id,
+                    workflow,
+                    start_revision,
+                ):
+                    self._record_stale_poll(workflow, step)
+                    return False
                 step.result = result
                 step.status = StepStatus.COMPLETED
             except Exception as e:
+                if not self._is_current_workflow(
+                    workflow_id,
+                    workflow,
+                    start_revision,
+                ):
+                    self._record_stale_poll(workflow, step)
+                    return False
                 step.error = str(e)
                 step.status = StepStatus.FAILED
                 workflow.status = StepStatus.FAILED
@@ -81,6 +137,47 @@ class WorkflowManager:
 
         workflow.status = StepStatus.COMPLETED
         return True
+
+    def _is_current_workflow(
+        self,
+        workflow_id: str,
+        workflow: Workflow,
+        revision: int,
+    ) -> bool:
+        current = self._workflows.get(workflow_id)
+        return (
+            current is workflow
+            and not workflow.deleted
+            and workflow.revision == revision
+        )
+
+    def _record_stale_poll(
+        self,
+        workflow: Workflow,
+        step: WorkflowStep,
+    ) -> None:
+        self._record_audit(
+            "stale_workflow_poll_rejected",
+            workflow.id,
+            revision=workflow.revision,
+            step_id=step.id,
+            step_name=step.name,
+        )
+
+    def _record_audit(
+        self,
+        event: str,
+        workflow_id: str,
+        **metadata: Any,
+    ) -> None:
+        self._audit_events.append(
+            {
+                "event": event,
+                "workflow_id": workflow_id,
+                "timestamp": time.time(),
+                **metadata,
+            }
+        )
 
 # 2019-03-27T19:58:07 update
 

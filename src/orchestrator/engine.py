@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Set
 
 from src.agent import AgentRegistry, AgentStatus
 from src.orchestrator.scheduler import TaskScheduler
@@ -24,6 +24,7 @@ class OrchestrationEngine:
             "on_error": [],
             "on_complete": [],
         }
+        self._deleted_workflows: Set[str] = set()
 
     def register_hook(self, event: str, callback: Callable) -> None:
         if event in self._hooks:
@@ -35,12 +36,36 @@ class OrchestrationEngine:
         while self._running:
             task = await self.scheduler.dequeue()
             if task:
+                if self._reject_deleted_workflow_task(task):
+                    continue
                 asyncio.create_task(self._execute_task(task))
             await asyncio.sleep(0.1)
 
     def stop(self) -> None:
         self._running = False
         logger.info("Orchestration engine stopped")
+
+    def mark_workflow_deleted(self, workflow_id: str) -> None:
+        self._deleted_workflows.add(workflow_id)
+        logger.info("Workflow %s marked deleted", workflow_id)
+
+    def is_workflow_active(self, workflow_id: str) -> bool:
+        return workflow_id not in self._deleted_workflows
+
+    def _reject_deleted_workflow_task(self, task: Dict[str, Any]) -> bool:
+        workflow_id = task.get("workflow_id")
+        if not workflow_id or workflow_id not in self._deleted_workflows:
+            return False
+
+        task_id = task.get("id")
+        if task_id:
+            self.scheduler.complete(task_id)
+        logger.warning(
+            "Rejected task %s for deleted workflow %s",
+            task_id or "unknown",
+            workflow_id,
+        )
+        return True
 
     async def _execute_task(self, task: Dict[str, Any]) -> None:
         task_id = task["id"]
@@ -82,7 +107,10 @@ class OrchestrationEngine:
         )
 
     def _execute_in_thread(self, agent: Dict, task: Dict) -> Any:
-        return {"status": "completed", "output": f"Task {task['id']} processed by {agent['name']}"}
+        return {
+            "status": "completed",
+            "output": f"Task {task['id']} processed by {agent['name']}",
+        }
 
 # 2019-04-24T14:55:39 update
 
