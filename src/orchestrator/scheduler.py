@@ -1,10 +1,12 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
+import logging
 import time
 from typing import Any, Dict, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class PriorityQueue:
@@ -31,30 +33,50 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(self, reservation_timeout: float = 300.0):
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self._reservation_timeout = reservation_timeout
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
         task["retries"] = 0
+        task["queue"] = queue
+        task["priority"] = priority
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         self._scheduled[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+        worker_id: Optional[str] = None,
+    ) -> Optional[Dict]:
+        self.reclaim_abandoned_reservations()
         now = time.time()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
@@ -65,6 +87,8 @@ class TaskScheduler:
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
             if task:
+                task["reserved_at"] = time.time()
+                task["reserved_by"] = worker_id
                 self._in_flight[task["id"]] = task
                 return task
         return None
@@ -80,6 +104,40 @@ class TaskScheduler:
                 self.enqueue(task, queue, priority=task.get("priority", 0))
                 return True
         return False
+
+    def reclaim_abandoned_reservations(
+        self,
+        worker_id: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> int:
+        now = time.time() if now is None else now
+        reclaimed = 0
+
+        for task_id, task in list(self._in_flight.items()):
+            reserved_at = task.get("reserved_at")
+            if reserved_at is None:
+                continue
+            if worker_id is not None and task.get("reserved_by") != worker_id:
+                continue
+            if now - reserved_at < self._reservation_timeout:
+                continue
+
+            self._in_flight.pop(task_id, None)
+            task.pop("reserved_at", None)
+            task.pop("reserved_by", None)
+            queue = task.get("queue", "default")
+            priority = task.get("priority", 0)
+            if queue not in self._queues:
+                self._queues[queue] = PriorityQueue()
+            self._queues[queue].push(task, priority)
+            reclaimed += 1
+            logger.info(
+                "reclaimed abandoned reserved job %s from worker %s",
+                task_id,
+                worker_id or "unknown",
+            )
+
+        return reclaimed
 
 # 2019-04-25T08:37:12 update
 

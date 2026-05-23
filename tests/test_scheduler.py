@@ -1,4 +1,3 @@
-import pytest
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -35,6 +34,60 @@ class TestTaskScheduler:
         import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_reclaim_abandoned_reserved_job(self):
+        self.scheduler = TaskScheduler(reservation_timeout=5)
+        self.scheduler.enqueue({"type": "test"}, priority=2)
+
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        task["reserved_at"] -= 10
+
+        reclaimed = self.scheduler.reclaim_abandoned_reservations(
+            worker_id="worker-1"
+        )
+        redelivered = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+
+        assert reclaimed == 1
+        assert redelivered["id"] == task["id"]
+        assert redelivered["reserved_by"] == "worker-2"
+        assert redelivered["type"] == "test"
+
+    def test_reclaim_keeps_active_reservation_in_flight(self):
+        self.scheduler = TaskScheduler(reservation_timeout=30)
+        self.scheduler.enqueue({"type": "active"})
+
+        import asyncio
+        task = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+
+        reclaimed = self.scheduler.reclaim_abandoned_reservations(
+            worker_id="worker-1",
+            now=task["reserved_at"] + 5,
+        )
+        next_task = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+
+        assert reclaimed == 0
+        assert next_task is None
+        assert self.scheduler.complete(task["id"])
+
+    def test_worker_disconnect_only_reclaims_that_workers_jobs(self):
+        self.scheduler = TaskScheduler(reservation_timeout=5)
+        self.scheduler.enqueue({"type": "worker-1-task"})
+        self.scheduler.enqueue({"type": "worker-2-task"})
+
+        import asyncio
+        first = asyncio.run(self.scheduler.dequeue(worker_id="worker-1"))
+        second = asyncio.run(self.scheduler.dequeue(worker_id="worker-2"))
+        first["reserved_at"] -= 10
+
+        reclaimed = self.scheduler.reclaim_abandoned_reservations(
+            worker_id="worker-1"
+        )
+        redelivered = asyncio.run(self.scheduler.dequeue(worker_id="worker-3"))
+
+        assert reclaimed == 1
+        assert redelivered["id"] == first["id"]
+        assert self.scheduler.complete(second["id"])
 
 # 2019-01-09T19:07:03 update
 
