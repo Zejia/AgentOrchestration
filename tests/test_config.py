@@ -10,6 +10,27 @@ class TestConfig:
         assert config.get("app.name") == "test"
         assert config.get("app.port") == 8080
 
+    def test_load_config_expands_user_path(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        config_dir = home / "ao"
+        config_dir.mkdir(parents=True)
+        config_file = config_dir / "config.json"
+        config_file.write_text('{"app": {"name": "home-config"}}')
+
+        monkeypatch.setenv("HOME", str(home))
+
+        config = Config("~/ao/config.json")
+        assert config.get("app.name") == "home-config"
+
+    def test_load_config_resolves_relative_path(self, tmp_path, monkeypatch):
+        config_file = tmp_path / "config.json"
+        config_file.write_text('{"app": {"name": "relative-config"}}')
+
+        monkeypatch.chdir(tmp_path)
+
+        config = Config("config.json")
+        assert config.get("app.name") == "relative-config"
+
     def test_default_value(self):
         config = Config()
         assert config.get("nonexistent.key", "default") == "default"

@@ -34,6 +34,11 @@ def cli():
     else:
         configure_logging("INFO")
 
+    if args.config:
+        Config(args.config)
+    else:
+        Config()
+
     if args.command == "init":
         print(f"Initializing project: {args.name}")
     elif args.command == "deploy":
